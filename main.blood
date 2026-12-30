@@ -1,0 +1,241 @@
+/// A live Bitcoin mainnet header sync: connect to a peer, handshake, and
+/// download and validate headers with the real consensus rules (linkage,
+/// retarget, median time past, proof-of-work).
+///
+/// This is a demo binary, not a full node: no block download, no UTXO set, no
+/// mempool, no listening, no persistence.
+///
+/// Run: `blood run`
+namespace blood_node
+
+/// Peer IPv4 octets for the demo (change to taste; any listening mainnet node).
+const PEER_A: u8 = 70u8
+const PEER_B: u8 = 166u8
+const PEER_C: u8 = 87u8
+const PEER_D: u8 = 132u8
+const PEER_PORT: u16 = 8333u16
+
+/// Header batches to fetch: each `headers` reply carries up to 2000.
+const MAX_BATCHES: u64 = 5
+
+/// Local failures.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The peer closed the connection.
+    Closed
+    /// A send made no progress.
+    Stalled
+    /// The peer sent more than the 2000 headers a `headers` message may carry.
+    TooManyHeaders { got: u64 }
+}
+
+/// A `u64` as decimal text.
+fn dec(n: u64) -> str {
+    if n == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    loop (x: u64 = n) {
+        if x == 0u64 {
+            break
+        } else {
+            digits.push((x % 10u64).to_u8() + 48u8)
+            continue(x / 10u64)
+        }
+    }
+    let s: str = ""
+    loop (i: u64 = digits.len()) {
+        if i == 0u64 {
+            break
+        } else {
+            std.text.push_byte(mut s, digits[i - 1u64] & 127u8)
+            continue(i - 1u64)
+        }
+    }
+    s
+}
+
+/// Display-order hex for a 32-byte internal hash.
+fn disp(h: [u8; 32]) -> str {
+    let rev: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 {
+        rev.push(h[31u64 - i])
+    }
+    std.enc.hex_str(rev)
+}
+
+fn ipv4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
+/// Read exactly `n` bytes from the socket.
+fn read_n(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno, Error } {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    loop (left: u64 = n, acc: Vec<u8> = out) {
+        if left == 0u64 {
+            break acc
+        } else {
+            let want = if left > 8192u64 { 8192u64 } else { left }
+            let scratch: Vec<u8> = Vec.with_capacity(want)
+            for i in 0..want {
+                scratch.push(0u8)
+            }
+            let k = std.os.recv(fd, mut scratch)?
+            if k == 0u64 {
+                fail Error.Closed
+            }
+            for i in 0..k {
+                acc.push(scratch[i])
+            }
+            continue(left - k, acc)
+        }
+    }
+}
+
+/// Send every byte, looping over partial writes.
+fn send_all(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno, Error } {
+    loop (off: u64 = 0) {
+        if off >= bytes.len() {
+            break
+        } else {
+            let k = std.os.send(fd, bytes[off..bytes.len()])?
+            if k == 0u64 {
+                fail Error.Stalled
+            }
+            continue(off + k)
+        }
+    }
+}
+
+/// Read one full wire message.
+fn read_message(fd: std.os.Fd) -> blood_wire.Message needs { std.os.Libc } fails { std.os.Errno, Error, blood_wire.Error } {
+    let head = read_n(fd, blood_wire.HEADER_LEN)?
+    let len = blood_wire.read_u32_le(head, 16u64)?.to_u64()
+    if len > blood_wire.MAX_PAYLOAD {
+        fail blood_wire.Error.TooLarge { len: len }
+    }
+    let payload = read_n(fd, len)?
+    let full: Vec<u8> = Vec.with_capacity(blood_wire.HEADER_LEN + len)
+    for i in 0..head.len() {
+        full.push(head[i])
+    }
+    for i in 0..payload.len() {
+        full.push(payload[i])
+    }
+    blood_wire.decode_message(blood_wire.MAINNET_MAGIC, full)?
+}
+
+/// Our `version` payload.
+fn our_version(nonce: u64) -> Vec<u8> {
+    blood_wire.encode_version(blood_wire.Version {
+        version: blood_wire.PROTOCOL_VERSION,
+        services: 0u64,
+        timestamp: 0u64,
+        addr_recv: blood_wire.NetAddr { services: 0u64, ip: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], port: 0u16 },
+        addr_send: blood_wire.NetAddr { services: 0u64, ip: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], port: 0u16 },
+        nonce: nonce,
+        user_agent: "/blood_node:0.1.0/",
+        start_height: 0u32,
+        relay: false,
+    })
+}
+
+/// The Bitcoin mainnet genesis block header, 80 bytes, as the chain's first header.
+const GENESIS_HEX: str = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c"
+
+fn genesis_header() -> blood_spv.Header fails { blood_spv.Error, std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(GENESIS_HEX)?
+    blood_spv.parse_header(bytes)?
+}
+
+/// Ask for up to 2000 headers after `locator`.
+fn ask_headers(fd: std.os.Fd, locator: [u8; 32]) needs { std.os.Libc } fails { std.os.Errno, Error, blood_wire.Error } {
+    let loc: Vec<[u8; 32]> = []
+    loc.push(locator)
+    let stop: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let payload = blood_wire.encode_getheaders(blood_wire.PROTOCOL_VERSION, loc, stop)
+    let wire = blood_wire.encode_message(blood_wire.MAINNET_MAGIC, "getheaders", payload)?
+    send_all(fd, wire)?
+}
+
+/// Both sides of the handshake have arrived, so `getheaders` may be sent.
+priv fn ready_to_ask(seen_version: bool, seen_verack: bool) -> bool {
+    seen_version && seen_verack
+}
+
+/// `sent` getheaders requests have gone out and a reply of `got` headers arrived:
+/// may one more request follow? Only on a full 2000-header reply, and only while
+/// the total stays under MAX_BATCHES.
+priv fn may_request_more(sent: u64, got: u64) -> bool {
+    got >= 2000u64 && sent < MAX_BATCHES
+}
+
+pub fn main() needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, Error, blood_wire.Error, blood_spv.Error, blood_daemon.Error, std.Malformed } {
+    let out = "blood_node: connecting to mainnet peer...\n"
+    std.sys.Stdio.write_out(out)?
+
+    let fd = std.os.tcp_connect(ipv4(PEER_A, PEER_B, PEER_C, PEER_D), PEER_PORT, .None)?
+    defer std.os.close(move fd)?
+
+    let v = blood_wire.encode_message(blood_wire.MAINNET_MAGIC, "version", our_version(0x62b1u64))?
+    send_all(fd, v)?
+
+    // The chain starts from the coin's hardcoded genesis header, trusted by hash.
+    let chain = blood_daemon.new_chain(move blood_daemon.bitcoin())
+    let genesis = genesis_header()?
+    let locator = blood_spv.header_hash(genesis)
+    let _seeded = blood_daemon.append(mut chain, move genesis)?
+    // Headers are requested only once BOTH sides of the handshake have arrived, and
+    // never more than MAX_BATCHES requests in total: the only place a new request is
+    // sent is `may_request_more`, which refuses once `sent` reaches MAX_BATCHES, and
+    // the reply to the last request is still read before the loop ends.
+    let result = loop (seen_version: bool = false, seen_verack: bool = false, sent: u64 = 0, chain: blood_daemon.Chain = chain, synced: u64 = 0) {
+        let m = read_message(fd)?
+        if m.command == "version" {
+            let theirs = blood_wire.decode_version(m.payload)?
+            std.sys.Stdio.write_out("peer version ${dec(theirs.version.to_u64())} ${theirs.user_agent}\n")?
+            let ack = blood_wire.encode_message(blood_wire.MAINNET_MAGIC, "verack", blood_wire.encode_verack())?
+            send_all(fd, ack)?
+            if ready_to_ask(true, seen_verack) && sent == 0u64 {
+                ask_headers(fd, locator)?
+                continue(true, seen_verack, 1u64, chain, synced)
+            }
+            continue(true, seen_verack, sent, chain, synced)
+        } else if m.command == "verack" {
+            if ready_to_ask(seen_version, true) && sent == 0u64 {
+                ask_headers(fd, locator)?
+                continue(seen_version, true, 1u64, chain, synced)
+            }
+            continue(seen_version, true, sent, chain, synced)
+        } else if m.command == "headers" {
+            let raw = blood_wire.decode_headers(m.payload)?
+            let got = raw.len()
+            if got > 2000u64 {
+                fail Error.TooManyHeaders { got: got }
+            }
+            if got == 0u64 {
+                break synced
+            }
+            for h in raw {
+                let hdr = blood_spv.parse_header(h)?
+                blood_daemon.append(mut chain, move hdr)?
+            }
+            let total = synced + got
+            let t = blood_daemon.tip(chain) ?? blood_spv.parse_header(raw[raw.len() - 1u64])?
+            std.sys.Stdio.write_out("height ${dec(blood_daemon.height(chain))} hash ${disp(blood_spv.header_hash(t))}\n")?
+            if !may_request_more(sent, got) {
+                break total
+            }
+            ask_headers(fd, blood_spv.header_hash(t))?
+            continue(seen_version, seen_verack, sent + 1u64, chain, total)
+        } else if m.command == "ping" {
+            let n = blood_wire.decode_nonce(m.payload)?
+            let pong = blood_wire.encode_message(blood_wire.MAINNET_MAGIC, "pong", blood_wire.encode_nonce(n))?
+            send_all(fd, pong)?
+            continue(seen_version, seen_verack, sent, chain, synced)
+        } else {
+            continue(seen_version, seen_verack, sent, chain, synced)
+        }
+    }
+    std.sys.Stdio.write_out("blood_node: synced ${dec(result)} headers from the live network\n")?
+}

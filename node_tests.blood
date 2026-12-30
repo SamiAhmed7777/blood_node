@@ -1,0 +1,62 @@
+/// Tests for the demo's own helpers: the hardcoded genesis header and the
+/// small formatting functions. The live sync itself is proven by running the
+/// binary against a mainnet peer.
+namespace blood_node
+
+test "the hardcoded genesis header hashes to the Bitcoin genesis block id" {
+    let g = genesis_header()?
+    assert blood_spv.hash_hex(g) == "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+}
+
+test "the genesis header meets its own proof-of-work target" {
+    let g = genesis_header()?
+    assert blood_spv.check_pow(g)
+}
+
+test "a freshly built chain accepts the genesis header as height 1" {
+    let chain = blood_daemon.new_chain(move blood_daemon.bitcoin())
+    let h = blood_daemon.append(mut chain, move genesis_header()?)?
+    assert h == 1u64
+    assert blood_daemon.height(chain) == 1u64
+}
+
+test "dec renders zero and multi-digit numbers" {
+    assert dec(0u64) == "0"
+    assert dec(7u64) == "7"
+    assert dec(1234567890u64) == "1234567890"
+}
+
+test "disp prints a hash in display byte order" {
+    let h: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    assert disp(h) == "0100000000000000000000000000000000000000000000000000000000000000"
+}
+
+test "getheaders is asked for only once both version and verack have arrived" {
+    assert !ready_to_ask(false, false)
+    assert !ready_to_ask(true, false)
+    assert !ready_to_ask(false, true)
+    assert ready_to_ask(true, true)
+}
+
+test "the request bound stops at MAX_BATCHES (5) getheaders requests in total" {
+    // A short reply always ends the run, whatever the count.
+    assert !may_request_more(1u64, 1999u64)
+    assert !may_request_more(1u64, 0u64)
+    // A full 2000-header reply asks again only while under the bound.
+    assert may_request_more(1u64, 2000u64)
+    assert may_request_more(2u64, 2000u64)
+    assert may_request_more(4u64, 2000u64)
+    // sent == 5 means five requests already went out: never a sixth.
+    assert !may_request_more(5u64, 2000u64)
+    // Walk the loop: request 1 is sent by the handshake, then one more per full batch.
+    let sent: u64 = 1u64
+    let rounds: u64 = loop (s: u64 = sent, n: u64 = 0u64) {
+        if !may_request_more(s, 2000u64) {
+            break n
+        } else {
+            continue(s + 1u64, n + 1u64)
+        }
+    }
+    assert rounds == 4u64
+    assert sent + rounds == MAX_BATCHES
+}

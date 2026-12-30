@@ -1,0 +1,7 @@
+Package {
+    name: "blood_node"
+    version: "0.1.0"
+    entry: "blood_node.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "blood_wire", source: .Git { url: "https://github.com/SamiAhmed7777/blood_wire.git", tag: "v0.1.0" } }, Dep { name: "blood_spv", source: .Git { url: "https://github.com/SamiAhmed7777/blood_spv.git", tag: "v0.1.0" } }, Dep { name: "blood_daemon", source: .Git { url: "https://github.com/SamiAhmed7777/blood_daemon.git", tag: "v0.2.0" } }]
+}

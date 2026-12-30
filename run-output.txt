@@ -1,0 +1,8 @@
+blood_node: connecting to mainnet peer...
+peer version 70017 /Satoshi:32.1.0/
+height 2001 hash 00000000dfd5d65c9d8561b4b8f60a63018fe3933ecb131fb37f905f87da951a
+height 4001 hash 00000000922e2aa9e84a474350a3555f49f06061fd49df50a9352f156692a842
+height 6001 hash 00000000dbbb79792303bdd1c6c4d7ab9c21bba0667213c2eca955e11230c5a5
+height 8001 hash 0000000094fbacdffec05aea9847000522a258c269ae37a74a818afb96fc27d9
+height 10001 hash 0000000099c744455f58e6c6e98b671e1bf7f37346bfd4cf5d0274ad8ee660cb
+blood_node: synced 10000 headers from the live network
